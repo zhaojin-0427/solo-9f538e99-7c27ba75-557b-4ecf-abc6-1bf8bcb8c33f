@@ -1,0 +1,47 @@
+<!doctype html>
+{#- base layout: minimal, no external assets -#}
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}书信阅览室{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('index') }}">书信阅览室</a>
+    <nav>
+      <a href="{{ url_for('index') }}">目录</a>
+      <form class="search" action="{{ url_for('search') }}" method="get" role="search">
+        <input type="search" name="q" value="{{ query or '' }}"
+               placeholder="按词查找" aria-label="按词查找" maxlength="200">
+        <button type="submit">查找</button>
+      </form>
+      {% if session.get('admin') %}
+        <a href="{{ url_for('admin_dashboard') }}">馆员</a>
+        <form action="{{ url_for('logout') }}" method="post" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="link">退出</button>
+        </form>
+      {% else %}
+        <a href="{{ url_for('login') }}">馆员入口</a>
+      {% endif %}
+    </nav>
+  </header>
+
+  <main>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="flashes">
+          {% for category, message in messages %}
+            <p class="flash {{ category }}">{{ message }}</p>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,30 @@
+services:
+  archive:
+    build: .
+    image: archive-reading-room:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      # Change this before exposing the service.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-librarian}"
+      # Set to a long random value to keep sessions across restarts; if unset,
+      # a key is generated once and stored under /data.
+      SECRET_KEY: "${SECRET_KEY:-}"
+      DATA_DIR: /data
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-0}"
+    volumes:
+      - archive-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  archive-data:

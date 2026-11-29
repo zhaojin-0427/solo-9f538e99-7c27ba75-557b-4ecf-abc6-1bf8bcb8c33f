@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} · 书信阅览室{% endblock %}
+{% block content %}
+<h1>{{ code }}</h1>
+<p>{{ message }}</p>
+<p>
+  {% if back_to_admin %}
+    <a href="{{ url_for('admin_dashboard') }}">返回馆员工作台</a>
+  {% else %}
+    <a href="{{ url_for('index') }}">返回目录</a>
+  {% endif %}
+</p>
+{% endblock %}

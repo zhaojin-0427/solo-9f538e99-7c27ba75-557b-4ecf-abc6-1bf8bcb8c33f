@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}第 {{ page.page_no }} 页 · 书信阅览室{% endblock %}
+
+{% block content %}
+<h1>第 {{ page.page_no }} 页</h1>
+<figure class="page-figure page-figure-reader">
+  <div class="page-canvas" style="aspect-ratio: {{ page.width }} / {{ page.height }};">
+    <img id="page-image"
+         src="{{ url_for('page_image', page_no=page.page_no, version=image_version) }}"
+         alt="第 {{ page.page_no }} 页扫描图（遮挡后）"
+         width="{{ page.width }}" height="{{ page.height }}">
+    {% if highlight %}
+      <div class="locator" aria-hidden="true"
+           style="left: {{ (highlight.x0 / page.width * 100)|round(4) }}%;
+                  top: {{ (highlight.y0 / page.height * 100)|round(4) }}%;
+                  width: {{ ((highlight.x1 - highlight.x0) / page.width * 100)|round(4) }}%;
+                  height: {{ ((highlight.y1 - highlight.y0) / page.height * 100)|round(4) }}%;"></div>
+    {% endif %}
+  </div>
+</figure>
+
+{% if highlight %}
+  <p class="locator-note">
+    已定位到第 {{ highlight.seq }} 词“{{ highlight.text }}”（图中方框）。
+  </p>
+{% endif %}
+
+<section class="page-text" aria-label="本页文字">
+  {% if words %}
+    <p>
+      {% for word in words %}
+        <span id="w{{ word.seq }}"
+              class="word{% if highlight and highlight.seq == word.seq %} hit{% endif %}"
+              data-seq="{{ word.seq }}"
+              data-box="{{ word.x0 }},{{ word.y0 }},{{ word.x1 }},{{ word.y1 }}"
+              title="第 {{ word.seq }} 词">{{ word.text }}</span>{{ word.text|word_gap }}
+      {% endfor %}
+    </p>
+    <p class="muted small">
+      把鼠标移到词上，可看到它在图中的位置。被遮挡的词不会出现在这里。
+    </p>
+  {% else %}
+    <p class="muted">这一页没有可显示的词。</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='page.js') }}"></script>
+{% endblock %}

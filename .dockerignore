@@ -1,0 +1,11 @@
+.git
+.gitignore
+.pytest_cache
+__pycache__
+*.pyc
+tests
+data
+*.db
+*.db-wal
+*.db-shm
+README.md

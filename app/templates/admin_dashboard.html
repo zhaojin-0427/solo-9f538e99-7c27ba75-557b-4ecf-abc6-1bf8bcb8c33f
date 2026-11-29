@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}馆员 · 书信阅览室{% endblock %}
+{% block body_class %}admin{% endblock %}
+
+{% block content %}
+<h1>馆员工作台</h1>
+
+<section class="panel">
+  <h2>逐页上传</h2>
+  <p class="muted small">
+    一页一张 RGB PNG（边长至多 {{ max_side or 4096 }} 像素），配一份词与像素框 JSON。
+    图和文字备齐后才可能开放。开放后仍可追加遮挡。
+  </p>
+  <form method="post" action="{{ url_for('admin_upload') }}"
+        enctype="multipart/form-data" class="upload-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>页码 <input type="number" name="page_no" min="1" required></label>
+    <label>页图 PNG <input type="file" name="image" accept="image/png" required></label>
+    <label>词框 JSON <input type="file" name="words" accept="application/json,.json" required></label>
+    <label class="check">
+      <input type="checkbox" name="publish" value="1"> 上传后立即尝试开放
+    </label>
+    <label class="check">
+      <input type="checkbox" name="replace_failed" value="1">
+      覆盖出图失败的旧页（用于页图丢失/损坏后重传；会清空该页遮挡）
+    </label>
+    <button type="submit">上传</button>
+  </form>
+  <details class="muted small">
+    <summary>词框 JSON 示例</summary>
+<pre>{
+  "page_no": 1,
+  "words": [
+    {"text": "尊敬的", "box": [120, 300, 240, 336]},
+    {"text": "先生",   "box": [252, 300, 340, 336]}
+  ]
+}</pre>
+    <p>框为页图像素坐标 <code>[x0, y0, x1, y1]</code>，需落在图内。仅支持 8 位 RGB PNG。</p>
+  </details>
+</section>
+
+<section class="panel">
+  <h2>各页状态</h2>
+  {% if pages %}
+    <table class="pages-table">
+      <thead>
+        <tr>
+          <th>页</th><th>状态</th><th>词</th><th>已遮词</th><th>遮挡框</th>
+          <th>公开版本</th><th>说明</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for page in pages %}
+          <tr>
+            <td>第 {{ page.page_no }} 页</td>
+            <td><span class="status {{ page.status }}">{{ page.status }}</span></td>
+            <td>{{ page.words }}</td>
+            <td>{{ page.removed_words }}</td>
+            <td>{{ page.redactions }}</td>
+            <td>{{ page.published_render_version if page.published_render_version is not none else '—' }}</td>
+            <td class="error-text">{{ page.render_error or '' }}</td>
+            <td><a href="{{ url_for('admin_page', page_no=page.page_no) }}">校阅</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">还没有上传任何页。</p>
+  {% endif %}
+</section>
+{% endblock %}

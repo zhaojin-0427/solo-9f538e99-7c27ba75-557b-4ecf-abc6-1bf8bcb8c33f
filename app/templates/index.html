@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{% if query %}查找“{{ query }}”{% else %}目录{% endif %} · 书信阅览室{% endblock %}
+
+{% block content %}
+<h1>{% if query %}查找“{{ query }}”{% else %}已开放的信件页{% endif %}</h1>
+
+{% if results is not none %}
+  <p class="muted">
+    {% if results %}{{ results|length }} 条结果（最多显示 200 条）{% else %}没有找到可见的词。{% endif %}
+  </p>
+  {% if results %}
+    <table class="results">
+      <thead><tr><th>页</th><th>词</th><th></th></tr></thead>
+      <tbody>
+        {% for row in results %}
+          <tr>
+            <td>第 {{ row.page_no }} 页</td>
+            <td><mark>{{ row.text }}</mark></td>
+            <td>
+              <a href="{{ url_for('read_page', page_no=row.page_no, seq=row.seq) }}#w{{ row.seq }}">在页面上定位</a>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+  <p><a href="{{ url_for('index') }}">返回目录</a></p>
+{% else %}
+  {% if pages %}
+    <ol class="page-list">
+      {% for page in pages %}
+        <li>
+          <a href="{{ url_for('read_page', page_no=page.page_no) }}">第 {{ page.page_no }} 页</a>
+        </li>
+      {% endfor %}
+    </ol>
+    <p class="muted">目前开放 {{ pages|length }} 页。没有列出的页尚未备齐或暂不出图，稍后再来。</p>
+    <p class="muted small">点开一页后，把鼠标移到正文词上可看它在图中的位置。</p>
+  {% else %}
+    <p class="muted">还没有开放的信件页。</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

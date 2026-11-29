@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}校阅第 {{ page.page_no }} 页 · 书信阅览室{% endblock %}
+{% block body_class %}admin{% endblock %}
+
+{% block content %}
+<h1>校阅第 {{ page.page_no }} 页</h1>
+
+<section class="panel status-panel" id="status-panel"
+         data-page-no="{{ page.page_no }}"
+         data-page-status="{{ page.status }}"
+         data-csrf="{{ csrf_token() }}">
+  <dl class="stats">
+    <dt>状态</dt>
+    <dd><span id="status-value" class="status {{ page.status }}">{{ page.status }}</span></dd>
+    <dt>公开版本</dt>
+    <dd id="published-version">{{ page.published_render_version if page.published_render_version is not none else '—' }}</dd>
+    <dt>词数 / 已遮词</dt>
+    <dd><span id="word-count">{{ page.words }}</span> / <span id="removed-count">{{ page.removed_words }}</span></dd>
+    <dt>遮挡框</dt>
+    <dd id="redaction-count">{{ page.redactions }}</dd>
+  </dl>
+  <p id="render-error" class="error-text">{{ page.render_error or '' }}</p>
+
+  <div class="actions">
+    <button id="publish-btn" type="button">开放这页</button>
+    <button id="retry-btn" type="button" class="secondary">重试出图</button>
+    <a class="button-link" href="{{ url_for('read_page', page_no=page.page_no) }}"
+       target="_blank" rel="noopener">查看读者视图</a>
+  </div>
+  <p class="muted small">
+    追加遮挡后，这一页会立即停止供读者阅读和搜索；重新出图成功后自动恢复。
+    若出图失败，这一页继续停供，其他页不受影响。
+  </p>
+</section>
+
+<section class="panel">
+  <h2>框选遮挡</h2>
+  <p class="muted small">
+    在页图上拖出矩形。凡压住词框任何一部分的遮挡，会把整个词从页面文字和搜索结果中去掉。
+  </p>
+  <div class="redact-wrap" id="redact-wrap">
+    <div class="redact-stage">
+      <img id="redact-image"
+           src="{{ url_for('admin_page_image', page_no=page.page_no) }}"
+           alt="第 {{ page.page_no }} 页（馆员视图）"
+           width="{{ page.width }}" height="{{ page.height }}"
+           draggable="false">
+      <div id="redaction-layer" class="redaction-layer" aria-hidden="true">
+        {% for r in redactions %}
+          <div class="rect" style="left: {{ (r.x0 / page.width * 100)|round(4) }}%;
+               top: {{ (r.y0 / page.height * 100)|round(4) }}%;
+               width: {{ ((r.x1 - r.x0) / page.width * 100)|round(4) }}%;
+               height: {{ ((r.y1 - r.y0) / page.height * 100)|round(4) }}%;"></div>
+        {% endfor %}
+      </div>
+      <div id="draw-box" class="draw-box" hidden></div>
+    </div>
+  </div>
+  <p id="pending-note" class="muted small"></p>
+  <button id="apply-btn" type="button" disabled>提交遮挡</button>
+
+  <h3>已有遮挡</h3>
+  {% if redactions %}
+    <table class="rect-table">
+      <thead><tr><th>#</th><th>x0</th><th>y0</th><th>x1</th><th>y1</th></tr></thead>
+      <tbody>
+        {% for r in redactions %}
+          <tr>
+            <td>{{ loop.index }}</td>
+            <td>{{ r.x0|round(1) }}</td><td>{{ r.y0|round(1) }}</td>
+            <td>{{ r.x1|round(1) }}</td><td>{{ r.y1|round(1) }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">尚无遮挡。</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>词与框</h2>
+  {% if words %}
+    <table class="word-table">
+      <thead><tr><th>#</th><th>词</th><th>x0</th><th>y0</th><th>x1</th><th>y1</th><th>公开可见</th></tr></thead>
+      <tbody>
+        {% for w in words %}
+          <tr class="{{ 'removed' if w.removed else '' }}" data-seq="{{ w.seq }}">
+            <td>{{ w.seq }}</td>
+            <td>{{ w.text }}</td>
+            <td>{{ w.x0|round(1) }}</td><td>{{ w.y0|round(1) }}</td>
+            <td>{{ w.x1|round(1) }}</td><td>{{ w.y1|round(1) }}</td>
+            <td>{{ '否' if w.removed else '是' }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">这一页没有词。请重新上传页图与词框后开放。</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='admin_page.js') }}"></script>
+{% endblock %}
