@@ -64,8 +64,8 @@ def test_publish_renders_and_masks(client, app_and_worker):
     upload(client)
     assert add_redactions(client, 1, [[5, 5, 65, 45]]).status_code == 200
     # add_redactions on a draft does not trigger a render
-    version = db.prepare_publish(1)
-    assert version == 1
+    prepared = db.prepare_publish(1)
+    assert prepared["version"] == 1
     assert render_once(worker) == 1
 
     page = db.get_page_by_no(1)

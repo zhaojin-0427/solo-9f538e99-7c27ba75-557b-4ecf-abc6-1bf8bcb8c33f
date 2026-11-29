@@ -4,10 +4,13 @@ Jobs are persisted in SQLite, so a crash or restart resumes them: on startup
 ``Database.reset_running_jobs`` returns interrupted jobs to ``pending`` and the
 worker's poll loop picks them up.
 
-A job claims the page, reads the one stored image, paints every stored
-redaction onto it, and swaps the result in place atomically.  The stored image
-is the already-masked one for a published page, which is exactly the base a
-supplementary redaction should paint onto (blackening is monotonic).
+A job claims the page, reads the current committed image, paints every stored
+redaction onto it, and commits the result under a fresh file name together
+with the ``published`` state.  The stored image is the already-masked one for
+a published page, which is exactly the base a supplementary redaction should
+paint onto (blackening is monotonic).  If the process dies after writing the
+new file but before committing, the old image and words remain authoritative
+and the orphan file is removed at startup.
 
 A failure marks only that page ``failed``: the page leaves the public state,
 other pages are untouched, and ``retry_job`` can requeue the same version.
@@ -22,6 +25,7 @@ from typing import Callable, Optional
 
 from .db import Database
 from .imaging import ImageStore, RenderError, render_masked
+from .imaging import render_rel_path_for_page
 
 log = logging.getLogger(__name__)
 
@@ -103,28 +107,29 @@ class RenderWorker:
             return
 
         rendered_sha = hashlib.sha256(rendered).hexdigest()
-        image_path = snapshot["page"]["image_path"]
-        previous = snapshot["image"]
+        page = snapshot["page"]
+        old_image_path = page["image_path"]
+        new_image_path = render_rel_path_for_page(
+            page["page_no"], version, rendered_sha
+        )
 
         def writer(data: bytes) -> None:
-            self.store.write_render(image_path, data)
-
-        def restore() -> None:
-            self.store.write_render(image_path, previous)
+            self.store.write_render(new_image_path, data)
 
         try:
             committed = self.db.commit_render(
                 page_id=page_id,
                 version=version,
+                new_image_path=new_image_path,
                 rendered_sha=rendered_sha,
                 writer=writer,
                 rendered_bytes=rendered,
-                restore=restore,
+                old_image_path=old_image_path,
             )
         except Exception as exc:
             # A write/DB failure must leave this page off the shelf without
-            # affecting any other page.  The previous persistent image is
-            # untouched (or restored) because the swap is atomic.
+            # affecting any other page.  The old committed image is untouched
+            # because renders never overwrite it in place.
             log.exception("page %s render v%s commit failed", page_id, version)
             self.db.fail_render(
                 page_id, version,
@@ -134,3 +139,8 @@ class RenderWorker:
         if not committed:
             # A newer upload/redaction won the race; that job is already queued.
             self.db.release_job(page_id, version)
+            return
+        # The publish row now points at the fresh edition.  Drop every other
+        # file of this page (the upload it replaced, older editions) so the
+        # page keeps exactly one persistent image at rest.
+        self.db.collect_unreferenced_images(self.store)

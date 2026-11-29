@@ -16,6 +16,17 @@ Words are removed wholesale when a redaction touches any part of their
 bounding box (a shared edge counts).  The flag is recomputed from the
 redaction geometry on every change.
 
+Image revisions are copy-on-write: every upload and every render is written
+to a fresh file name, and the database transaction that records the new
+``image_path``/``image_sha256``/words is the single point at which that file
+becomes current.  A process that dies before the commit leaves an
+unreferenced file, which startup garbage collection removes; the previously
+committed image, words and redactions remain exactly as they were.
+
+``draft_revision`` increments on every uploaded manuscript.  Publishing takes
+the revision the librarian reviewed, so a review page left open across a
+re-upload cannot start a render of the newer, unreviewed manuscript.
+
 Render jobs live in the database, so a crash/restart can resume them.
 """
 
@@ -32,8 +43,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS pages (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     page_no         INTEGER NOT NULL UNIQUE,
-    -- Relative path of the page's ONE persistent image.  On first successful
-    -- publication it is atomically overwritten by the masked render.
+    -- Relative path of the page's ONE current image.  Uploads and renders
+    -- write a fresh file; the row update that changes this path is the
+    -- commit point.
     image_path      TEXT NOT NULL,
     -- sha256 of the image currently stored at image_path.
     image_sha256    TEXT NOT NULL,
@@ -44,6 +56,9 @@ CREATE TABLE IF NOT EXISTS pages (
     render_error    TEXT,
     render_version  INTEGER NOT NULL DEFAULT 0,
     published_render_version INTEGER,
+    -- Bumped whenever the uploaded image/words are replaced.  A publish
+    -- request names the revision its review page showed.
+    draft_revision  INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -115,6 +130,23 @@ class Database:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring a database written by an older release up to date.
+
+        Data volumes started before ``draft_revision`` existed keep working;
+        their page rows start at revision 0, which is a valid review token.
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(pages)").fetchall()
+        }
+        if "draft_revision" not in columns:
+            self._conn.execute(
+                "ALTER TABLE pages ADD COLUMN draft_revision "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
     # -- plumbing -----------------------------------------------------
     @contextmanager
@@ -157,12 +189,17 @@ class Database:
     ) -> dict:
         """Create a page or replace an unpublished page's content.
 
-        The public-state guard and the image write happen under the same lock
-        as reader requests, so a rejected upload can never clobber the public
-        image.  A page that was once public may be re-uploaded only when it is
-        ``failed`` and the caller explicitly opts in (recovery from a lost or
-        corrupt image); its render version keeps counting upward so old image
-        URLs stay dead.
+        The image write (``writer``) and the row update happen inside one
+        ``BEGIN IMMEDIATE`` transaction, after which the new ``image_path``,
+        hash, words and bumped ``draft_revision`` are all-or-nothing.  The
+        caller is expected to point ``image_path`` at a *fresh* file, so a
+        crash before commit leaves the old file, words and redactions intact.
+
+        The public-state guard runs before the image write, so a rejected
+        upload can never clobber the current manuscript.  A page that was
+        once public may be re-uploaded only when it is ``failed`` and the
+        caller explicitly opts in (recovery from a lost or corrupt image);
+        its render version keeps counting upward so old image URLs stay dead.
 
         Any previous words, redactions and queued renders are discarded.
         """
@@ -188,8 +225,8 @@ class Database:
                 cur = conn.execute(
                     """INSERT INTO pages
                            (page_no, image_path, image_sha256, width, height,
-                            status)
-                       VALUES (?, ?, ?, ?, ?, 'draft')""",
+                            status, draft_revision)
+                       VALUES (?, ?, ?, ?, ?, 'draft', 1)""",
                     (page_no, image_path, image_sha256, width, height),
                 )
                 page_id = cur.lastrowid
@@ -201,6 +238,7 @@ class Database:
                               width = ?, height = ?, status = 'draft',
                               render_error = NULL,
                               published_render_version = NULL,
+                              draft_revision = draft_revision + 1,
                               updated_at = datetime('now')
                         WHERE id = ?""",
                     (image_path, image_sha256, width, height, page_id),
@@ -222,13 +260,14 @@ class Database:
                 ],
             )
             self._recompute_removed(conn, page_id)
-            # Write the image last: if it fails, the transaction rolls back
-            # and the page keeps its previous (unpublished or public) state.
+            # Write the image last inside the transaction: if it fails, the
+            # transaction rolls back and the page keeps its previous state.
             if writer is not None:
                 writer()
-            return conn.execute(
+            page = conn.execute(
                 "SELECT * FROM pages WHERE id = ?", (page_id,)
             ).fetchone()
+        return page
 
     def get_page(self, page_id: int) -> Optional[dict]:
         return self.query_one("SELECT * FROM pages WHERE id = ?", (page_id,))
@@ -243,6 +282,25 @@ class Database:
         return self.query(
             "SELECT * FROM pages WHERE status = 'published' ORDER BY page_no ASC"
         )
+
+    def image_paths_by_page(self) -> dict[int, set[str]]:
+        """Every image file name (basename) currently referenced by a row."""
+        keep: dict[int, set[str]] = {}
+        for row in self.query("SELECT page_no, image_path FROM pages"):
+            keep.setdefault(row["page_no"], set()).add(
+                os.path.basename(row["image_path"])
+            )
+        return keep
+
+    def collect_unreferenced_images(self, store) -> None:
+        """Delete page images no row references, under the DB lock.
+
+        Holding the same lock as writers means a file being promoted or
+        rendered (both happen inside a transaction) cannot be mistaken for
+        garbage.  Safe to run on every upload and at startup.
+        """
+        with self._lock:
+            store.collect_garbage(self.image_paths_by_page())
 
     def get_words(self, page_id: int, include_removed: bool = True) -> list[dict]:
         if include_removed:
@@ -364,11 +422,18 @@ class Database:
         )
 
     # -- publication / render state ----------------------------------
-    def prepare_publish(self, page_id: int) -> Optional[int]:
+    def prepare_publish(
+        self, page_id: int, expected_revision: Optional[int] = None
+    ) -> Optional[dict]:
         """Queue a publication render.
 
-        Returns the new version, or ``None`` when the page is already public,
-        already rendering, or missing its text.
+        ``expected_revision`` is the ``draft_revision`` the librarian's review
+        page was built from.  When it no longer matches, the manuscript has
+        been re-uploaded since (even if only the words changed) and the stale
+        page is refused rather than publishing material nobody reviewed.
+
+        Returns ``{"version", "revision"}``, or ``None`` when the page is
+        already public/rendering, missing its text, or the revision is stale.
         """
         with self.tx() as conn:
             page = conn.execute(
@@ -376,6 +441,14 @@ class Database:
             ).fetchone()
             if page is None:
                 raise KeyError(page_id)
+            if (
+                expected_revision is not None
+                and page["draft_revision"] != expected_revision
+            ):
+                # Checked before status: if newer material has already gone
+                # public, a stale review page must still be told to re-review
+                # rather than be told "already open".
+                return None
             if page["status"] in ("published", "rendering"):
                 return None
             words = conn.execute(
@@ -392,14 +465,17 @@ class Database:
                 (version, page_id),
             )
             self._enqueue(conn, page_id, version)
-            return version
+            return {"version": version, "revision": page["draft_revision"]}
 
     def snapshot_for_render(self, page_id: int, version: int, store) -> Optional[dict]:
-        """Read the page's single image and hash it under the DB lock.
+        """Read the page's current image and hash it under the DB lock.
 
         Returns ``None`` when the job was superseded.  When the job is still
-        current but its stored image is missing, returns an ``error`` entry so
-        the worker fails this page rather than looping forever.
+        current but its stored image is missing or does not match the
+        committed hash, returns an ``error`` entry so the worker fails this
+        page rather than rendering bytes nobody verified.  Successful uploads
+        are gated by the same check, so silent disk corruption cannot turn a
+        stale file into a published edition.
         """
         with self._lock:
             page = self._conn.execute(
@@ -418,19 +494,10 @@ class Database:
                                  % page["page_no"]}
             actual_sha = hashlib.sha256(data).hexdigest()
             if actual_sha != page["image_sha256"]:
-                # A crash between the atomic image swap and the database
-                # commit leaves the newer bytes on disk with the older hash.
-                # For a published page those bytes are a strictly more-masked
-                # render, so adopt them; for a draft it is the uploaded image
-                # itself.  Either way painting is monotonic, so re-rendering
-                # from what is on disk is correct.  Record the actual hash and
-                # continue rather than publish bytes the DB did not know.
-                self._conn.execute(
-                    """UPDATE pages SET image_sha256 = ?,
-                              updated_at = datetime('now')
-                        WHERE id = ?""",
-                    (actual_sha, page_id),
-                )
+                return {
+                    "error": "stored image for page %d does not match the "
+                             "committed upload" % page["page_no"]
+                }
             redactions = self._conn.execute(
                 "SELECT x0, y0, x1, y1 FROM redactions WHERE page_id = ? "
                 "ORDER BY id",
@@ -494,19 +561,26 @@ class Database:
         self,
         page_id: int,
         version: int,
+        new_image_path: str,
         rendered_sha: str,
         writer: Callable[[bytes], None],
         rendered_bytes: bytes,
-        restore: Optional[Callable[[], None]] = None,
+        old_image_path: Optional[str] = None,
     ) -> bool:
-        """Write the rendered image and publish, if the version is current.
+        """Write the rendered image to a fresh file and publish atomically.
 
-        The file write and the state change happen under the database lock.
+        The new file name is recorded in the same transaction that flips the
+        page to ``published``.  A crash after the write but before the commit
+        leaves an orphan file that startup garbage collection removes; the
+        old committed image and its words stay exactly as they were.  After a
+        successful commit the superseded file is deleted, so the page keeps a
+        single persistent image at rest.
+
         The version guard rejects a render that a newer redaction or upload
-        superseded.  If the database write fails after the image was swapped
-        in, ``restore`` puts the previous image back so the stored file and
-        the recorded hash stay consistent.
+        superseded.  ``new_image_path`` is a fresh name, so a failed commit
+        only ever removes bytes this attempt wrote.
         """
+        committed = False
         try:
             with self.tx() as conn:
                 page = conn.execute(
@@ -523,11 +597,12 @@ class Database:
                     """UPDATE pages
                           SET status = 'published',
                               published_render_version = ?,
+                              image_path = ?,
                               image_sha256 = ?,
                               render_error = NULL,
                               updated_at = datetime('now')
                         WHERE id = ?""",
-                    (version, rendered_sha, page_id),
+                    (version, new_image_path, rendered_sha, page_id),
                 )
                 conn.execute(
                     """UPDATE render_jobs
@@ -536,14 +611,22 @@ class Database:
                         WHERE page_id = ? AND requested_version = ?""",
                     (page_id, version),
                 )
-                return True
+                committed = True
         except Exception:
-            if restore is not None:
-                try:
-                    restore()
-                except OSError:
-                    pass
+            # The transaction rolled back: the fresh file is unreferenced.
+            # Never delete a file that was already referenced by the row.
+            try:
+                os.unlink(new_image_path)
+            except OSError:
+                pass
             raise
+        if committed and old_image_path and old_image_path != new_image_path:
+            # The new row is authoritative; the superseded edition can go.
+            try:
+                os.unlink(old_image_path)
+            except OSError:
+                pass
+        return True
 
     def fail_render(self, page_id: int, version: int, error: str) -> None:
         with self.tx() as conn:
@@ -584,7 +667,13 @@ class Database:
             self._enqueue(conn, page_id, version)
             return version
     def reset_running_jobs(self) -> None:
-        """On startup, return interrupted jobs to the queue."""
+        """On startup, return interrupted jobs to the queue.
+
+        Only unfinished work is touched: ``running`` jobs go back to
+        ``pending``, and a page left in ``rendering`` without a job row gets
+        one.  Published pages are not rescanned here, so their reading and
+        search paths are available immediately after a restart.
+        """
         with self.tx() as conn:
             conn.execute(
                 "UPDATE render_jobs SET state = 'pending' WHERE state = 'running'"

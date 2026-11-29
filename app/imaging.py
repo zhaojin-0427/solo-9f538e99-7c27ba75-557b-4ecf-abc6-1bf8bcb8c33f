@@ -2,16 +2,28 @@
 
 Storage layout
 --------------
-``data/images/pages/<page_no>.png``  the single persistent image per page
-``data/tmp/<name>/render-*.png``     transient render output, never served
+``data/images/pages/<page_no>.<sha12>.png``
+    an uploaded manuscript.  New uploads always get a fresh name, so writing
+    a replacement never destroys the file the database still points at.
+``data/images/pages/<page_no>.v<version>.<sha12>.png``
+    a masked edition written by the render worker, likewise under a fresh
+    name so the edition being served is never overwritten.
+``data/images/pages/<page_no>.png``
+    legacy name used by data volumes written before re-uploads became
+    copy-on-write; still read in place until the page is re-uploaded.
+``data/tmp/...``
+    transient upload/render scratch files, never served.
 
-Exactly one *persistent* image exists per page.  The upload is stored there;
-the first render masks that file in place (atomic ``os.replace``).  A
-supplementary redaction re-renders by painting on top of the already-masked
-image -- blackening is monotonic, so this produces exactly what masking the
-original would -- and again replaces the one file.  The scratch copy under
-``tmp/`` is the only extra image during generation and is gone as soon as the
-replacement lands or the render fails.
+Exactly one *persistent* image exists per page at rest.  A re-upload is
+staged in ``tmp/`` and promoted to its fresh persistent name before the
+database transaction commits; if the process dies before that commit the
+database still points at the old file, so deleting the unreferenced new file
+at startup restores the previous manuscript.  A successful commit makes the
+new file authoritative, after which the old file is deleted.  At most one
+extra image (the new one) exists during a re-upload.
+
+A render paints every recorded rectangle onto the current image.  Blackening
+is monotonic, so painting them all again after an interrupted render is safe.
 """
 
 from __future__ import annotations
@@ -19,8 +31,10 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 import tempfile
+from typing import Iterable, Optional
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
@@ -95,7 +109,29 @@ def render_masked(source_png: bytes, redactions: list[dict]) -> bytes:
 
 
 def rel_path_for_page(page_no: int) -> str:
+    """Legacy single-image name (pre copy-on-write data volumes)."""
     return "pages/%06d.png" % page_no
+
+
+def versioned_rel_path_for_page(page_no: int, sha256: str) -> str:
+    """Fresh persistent name for an upload; never collides with the old one."""
+    return "pages/%06d.%s.png" % (page_no, sha256[:12])
+
+
+def render_rel_path_for_page(page_no: int, version: int, sha256: str) -> str:
+    """Name for a masked edition.
+
+    Keyed by render version *and* content, so a new edition never overwrites
+    the file currently being served.  In particular a retry of a ``failed``
+    page (same version) cannot clobber the last good image: if the commit
+    fails, only this fresh file is removed.
+    """
+    return "pages/%06d.v%d.%s.png" % (page_no, version, sha256[:12])
+
+
+_PAGE_IMAGE_NAME = re.compile(
+    r"^(\d{6})(?:\.v\d+)?(?:\.[0-9a-f]{12})?\.png$"
+)
 
 
 class ImageStore:
@@ -127,7 +163,7 @@ class ImageStore:
         return tmp
 
     def promote(self, staged: str, rel_path: str) -> None:
-        """Move a staged upload into place as the page's single image."""
+        """Move a staged upload into place as the page's image."""
         dst = self.path(rel_path)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         os.replace(staged, dst)
@@ -136,12 +172,7 @@ class ImageStore:
         _unlink(staged)
 
     def store_upload(self, rel_path: str, raw: bytes) -> None:
-        """Persist an upload as the page's single image (atomic replace).
-
-        Used to restore a previous image after a failed transaction; the
-        scratch copy lives under ``tmp/`` so the image directory never holds
-        more than the one file.
-        """
+        """Persist bytes as a page image (atomic replace)."""
         dst = self.path(rel_path)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         self._atomic_write(self.tmp_dir(rel_path), "restore", raw, dst)
@@ -163,10 +194,43 @@ class ImageStore:
         _unlink(self.path(rel_path))
         shutil.rmtree(self.tmp_dir(rel_path), ignore_errors=True)
 
-    def cleanup_tmp(self) -> None:
-        """Remove scratch files left behind by a crashed process."""
+    def collect_garbage(self, keep: dict[str, set[str]]) -> None:
+        """Delete page images no page row points at.
+
+        ``keep`` maps page number to the set of image *basenames* that page
+        owns (its current ``image_path``; a pending upload leaves the old file
+        referenced until the new row commits).  Leftovers are uploads that were
+        promoted but whose database transaction never committed, or images
+        superseded by a successful re-upload/render.
+        """
+        pages_dir = os.path.join(self.images, "pages")
+        try:
+            names = os.listdir(pages_dir)
+        except OSError:
+            return
+        for name in names:
+            match = _PAGE_IMAGE_NAME.match(name)
+            if match is None:
+                continue
+            page_no = int(match.group(1))
+            if name in keep.get(page_no, set()):
+                continue
+            path = os.path.join(pages_dir, name)
+            if os.path.isfile(path):
+                _unlink(path)
+
+    def cleanup_tmp(self, keep: Optional[Iterable[str]] = None) -> None:
+        """Remove scratch files left behind by a crashed process.
+
+        ``keep`` names recently-created upload staging files that may still be
+        between the filesystem write and their database commit in a live
+        process; everything else under ``tmp/`` is disposable.
+        """
+        kept = set(keep or ())
         for name in os.listdir(self.tmp):
             path = os.path.join(self.tmp, name)
+            if path in kept:
+                continue
             if os.path.isdir(path):
                 shutil.rmtree(path, ignore_errors=True)
             else:

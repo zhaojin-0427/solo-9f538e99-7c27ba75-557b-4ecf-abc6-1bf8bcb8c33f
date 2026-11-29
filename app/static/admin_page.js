@@ -11,6 +11,9 @@
 
   var pageNo = panel.dataset.pageNo;
   var csrf = panel.dataset.csrf;
+  // The manuscript this page was reviewed against.  Publishing names it, so
+  // a re-upload opened in another tab cannot slip unreviewed content out.
+  var reviewRevision = panel.dataset.draftRevision;
   var img = document.getElementById("redact-image");
   var wrap = document.getElementById("redact-wrap");
   var layer = document.getElementById("redaction-layer");
@@ -180,9 +183,28 @@
 
   publishBtn.addEventListener("click", function () {
     publishBtn.disabled = true;
-    api("/admin/pages/" + pageNo + "/publish", { method: "POST" })
-      .then(function (body) { updateStatus(body.page); pollUntilSettled(); })
-      .catch(function (err) { window.alert(err.message); })
+    api("/admin/pages/" + pageNo + "/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: Number(reviewRevision) })
+    })
+      .then(function (body) {
+        updateStatus(body.page);
+        // A re-upload may have landed since this page was rendered; show the
+        // fresh review instead of the stale markup.
+        if (body.page.draft_revision != null &&
+            String(body.page.draft_revision) !== String(reviewRevision)) {
+          window.location.reload();
+          return;
+        }
+        pollUntilSettled();
+      })
+      .catch(function (err) {
+        window.alert(err.message);
+        // The review is stale (the manuscript was replaced); show the current
+        // page instead of leaving a misleading "open" button in place.
+        window.location.reload();
+      })
       .finally(function () { publishBtn.disabled = false; });
   });
 

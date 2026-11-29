@@ -44,9 +44,9 @@ from .imaging import (
     ImageStore,
     ImageValidationError,
     MAX_SIDE,
-    rel_path_for_page,
     render_masked,
     validate_png_bytes,
+    versioned_rel_path_for_page,
 )
 from .worker import RenderWorker
 
@@ -255,9 +255,16 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
 
     app.extensions["archive"] = {"db": db, "store": store, "worker": worker}
 
-    # Recover after a crash/restart: stale scratch files are disposable, and
-    # interrupted renders must go back on the queue.
+    # Recover after a crash/restart.  Only unfinished work is repaired here:
+    # scratch files and unreferenced images (a re-upload that never committed)
+    # are removed, and interrupted renders go back on the queue.  Published
+    # pages are not reprocessed, so reading and search work at once.  Image
+    # promotion happens under the database lock, so this garbage collection
+    # cannot race a live upload's commit; scratch-file cleanup can only spoil
+    # an upload that was mid-flight in another process (that request fails
+    # cleanly and leaves the old manuscript intact).
     store.cleanup_tmp()
+    db.collect_unreferenced_images(store)
     db.reset_running_jobs()
     _mark_missing_public_images(db, store)
 
@@ -461,9 +468,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                 "词框 JSON 中的 page_no 与表单页码不一致", 400
             )
 
-        rel_path = rel_path_for_page(page_no)
+        # Copy-on-write: the new manuscript goes to a fresh file name.  The
+        # old file, its words and redactions stay authoritative until the
+        # transaction commits, so an interrupted re-upload is fully undone by
+        # startup garbage collection (and nothing can pair new bytes with the
+        # old words).
+        rel_path = versioned_rel_path_for_page(page_no, sha)
         staged = store.stage(raw)
-        previous = store.read(rel_path) if store.exists(rel_path) else None
         replace_failed = _bool(request.form.get("replace_failed"))
         try:
             page = db.upsert_draft(
@@ -478,22 +489,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             )
         except PageConflictError as exc:
             return _upload_error(str(exc), 409)
-        except Exception:
-            # The image file may already have been promoted when the database
-            # transaction failed.  Put the previous file back (or remove the
-            # orphan, so no unrecorded image lingers) to keep disk and
-            # database consistent.
-            if previous is not None:
-                store.store_upload(rel_path, previous)
-            else:
-                store.remove(rel_path)
-            raise
         finally:
             store.discard_staged(staged)
-
+        # The new row is authoritative; any prior image of this page and any
+        # upload that failed before committing are now unreferenced.
+        db.collect_unreferenced_images(store)
         if _bool(request.form.get("publish")):
-            version = db.prepare_publish(page["id"])
-            if version is not None:
+            prepared = db.prepare_publish(page["id"])
+            if prepared is not None:
                 worker.notify()
                 flash("第 %d 页已上传，正在出图并开放。" % page_no, "ok")
             else:
@@ -595,26 +598,47 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     @csrf_protected
     def admin_publish(page_no: int):
         page = get_page_or_404(page_no)
-        if not store.exists(page["image_path"]):
-            flash("页图尚未备齐，无法开放。", "error")
-            if wants_json():
-                return jsonify({"error": "page image missing"}), 409
-            return redirect(url_for("admin_page", page_no=page_no))
-        version = db.prepare_publish(page["id"])
-        if version is None:
-            page = db.get_page(page["id"])
-            if page["status"] == "published":
-                message = "这一页已经开放。"
-            elif page["status"] == "rendering":
-                message = "这一页正在出图。"
-            else:
-                message = "页图或文字尚未备齐，无法开放。"
-            flash(message, "warn")
-        else:
+        payload = request.get_json(silent=True)
+        expected_revision = None
+        if isinstance(payload, dict) and payload.get("revision") is not None:
+            try:
+                expected_revision = int(payload["revision"])
+            except (TypeError, ValueError):
+                return jsonify({"error": "invalid revision"}), 400
+        prepared = db.prepare_publish(page["id"], expected_revision=expected_revision)
+        if prepared is not None:
             worker.notify()
             flash("已开始出图；成功后开放第 %d 页。" % page_no, "ok")
+            if wants_json():
+                return jsonify({"page": _page_json(db.get_page(page["id"]))})
+            return redirect(url_for("admin_page", page_no=page_no))
+
+        page = db.get_page(page["id"])
+        if (
+            expected_revision is not None
+            and page["draft_revision"] != expected_revision
+        ):
+            message = "稿件已更换，请重新校阅后再开放。"
+            stale = True
+        elif not store.exists(page["image_path"]):
+            message = "页图尚未备齐，无法开放。"
+            stale = False
+        elif page["status"] == "published":
+            message = "这一页已经开放。"
+            stale = False
+        elif page["status"] == "rendering":
+            message = "这一页正在出图。"
+            stale = False
+        else:
+            message = "页图或文字尚未备齐，无法开放。"
+            stale = False
+        flash(message, "warn")
         if wants_json():
-            return jsonify({"page": _page_json(db.get_page(page["id"]))})
+            body = {"page": _page_json(page)}
+            if stale:
+                body["error"] = message
+                body["code"] = "stale_review"
+            return jsonify(body), 409
         return redirect(url_for("admin_page", page_no=page_no))
 
     @app.post("/admin/pages/<int:page_no>/retry")
@@ -689,6 +713,7 @@ def _page_json(page: dict) -> dict:
         "height": page["height"],
         "render_version": page["render_version"],
         "published_render_version": page["published_render_version"],
+        "draft_revision": page["draft_revision"],
         "render_error": page["render_error"],
         "image_sha256": page["image_sha256"],
     }
